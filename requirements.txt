@@ -1,0 +1,5 @@
+feedparser
+requests
+openai>=1.99.9
+audioop-lts
+pydub

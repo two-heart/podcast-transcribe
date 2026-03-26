@@ -1,0 +1,35 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local virtualenv in repo root
+/.venv/
+/venv/
+/env/
+/bin/
+/include/
+/lib/
+/share/
+/pyvenv.cfg
+/CACHEDIR.TAG
+
+# Local env files
+.env
+.env.*
+
+# Generated downloads and transcript output
+/episodes_*/
+/epispodes_*/
+/episodes_downloads/
+/transcripts/
+**/transcripts/
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.mp4
+*.mpeg
+*.ogg
+*.webm
+*.srt
+*.vtt
