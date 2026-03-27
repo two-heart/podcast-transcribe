@@ -1,5 +1,5 @@
 feedparser
 requests
-openai>=1.99.9
+openai>=1.99.9,<2
 audioop-lts
 pydub

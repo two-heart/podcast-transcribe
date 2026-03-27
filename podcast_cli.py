@@ -7,10 +7,12 @@ from pathlib import Path
 from typing import Optional
 
 from transcription_engine import (
+    canonical_audio_name,
     DEFAULT_EXTS,
     DEFAULT_TRANSCRIBE_FORMAT,
     DEFAULT_TRANSCRIBE_MODEL,
     FORMAT_CHOICES,
+    preflight_transcription_environment,
     resolve_input_dir,
     run_transcribe,
 )
@@ -20,10 +22,16 @@ def _download_file(url: str, folder: Path) -> tuple[Path, bool]:
     import requests
     from urllib.parse import urlparse
 
-    filename = Path(urlparse(url).path).name or "file"
+    filename = canonical_audio_name(url)
     filepath = folder / filename
     if filepath.exists():
         print(f"    Already downloaded: {filepath.name}")
+        return filepath, False
+
+    legacy_path = folder / Path(urlparse(url).path).name
+    if legacy_path != filepath and legacy_path.exists():
+        legacy_path.rename(filepath)
+        print(f"    Renamed legacy download: {legacy_path.name} -> {filepath.name}")
         return filepath, False
 
     print(f"    Downloading: {filename}")
@@ -216,6 +224,7 @@ def main() -> None:
     include_exts = [ext.strip().lstrip(".") for ext in args.exts.split(",") if ext.strip()]
 
     if args.cmd == "transcribe":
+        preflight_transcription_environment()
         input_dir = resolve_input_dir(args.input)
         if not input_dir.exists() or not input_dir.is_dir():
             raise SystemExit(f"Input folder not found or not a directory: {input_dir}")
@@ -231,6 +240,7 @@ def main() -> None:
         return
 
     if args.cmd == "run":
+        preflight_transcription_environment()
         dest = download_from_rss(args.rss, args.keyword, args.outdir)
         run_transcribe(
             dest,

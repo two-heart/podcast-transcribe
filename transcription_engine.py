@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
 import re
+import shutil
 import time
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import unquote, urlparse
 
 
 DEFAULT_TRANSCRIBE_MODEL = os.environ.get(
@@ -41,14 +44,33 @@ class TranscriptSegment:
     speaker: Optional[str] = None
 
 
+def canonical_audio_name(name_or_url: str) -> str:
+    candidate = Path(unquote(urlparse(name_or_url).path)).name
+    decoded_candidate = unquote(candidate)
+    if decoded_candidate.startswith(("http://", "https://")):
+        nested_name = Path(unquote(urlparse(decoded_candidate).path)).name
+        if nested_name:
+            return nested_name
+    return candidate or "file"
+
+
 def find_audio_files(folder: Path, exts: Iterable[str]) -> List[Path]:
     normalized_exts = {f".{ext.strip().lstrip('.').lower()}" for ext in exts if ext.strip()}
-    files = [
+    files = sorted(
         file_path
         for file_path in folder.rglob("*")
         if file_path.is_file() and file_path.suffix.lower() in normalized_exts
-    ]
-    return sorted(files)
+    )
+
+    filtered: List[Path] = []
+    for file_path in files:
+        canonical_name = canonical_audio_name(file_path.name)
+        canonical_path = file_path.with_name(canonical_name)
+        if canonical_path != file_path and canonical_path.exists():
+            continue
+        filtered.append(file_path)
+
+    return filtered
 
 
 def resolve_input_dir(input_path: Optional[str]) -> Path:
@@ -130,6 +152,68 @@ def _result_to_obj(result: Any) -> dict[str, Any]:
     return {"text": _serialize_result_to_text(result)}
 
 
+def _load_json_mapping(value: Any) -> Optional[dict[str, Any]]:
+    if isinstance(value, dict):
+        return value
+
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="ignore")
+
+    if isinstance(value, str):
+        try:
+            loaded = json.loads(value)
+        except Exception:
+            return None
+        return loaded if isinstance(loaded, dict) else None
+
+    return None
+
+
+def _extract_raw_json_payload(response: Any) -> dict[str, Any]:
+    producers: list[Any] = []
+
+    for attr_name in ("json", "text", "read"):
+        attr = getattr(response, attr_name, None)
+        if attr is not None:
+            producers.append(attr)
+
+    for attr_name in ("http_response", "response"):
+        raw = getattr(response, attr_name, None)
+        if raw is None:
+            continue
+        for raw_attr_name in ("json", "text", "read", "content"):
+            attr = getattr(raw, raw_attr_name, None)
+            if attr is not None:
+                producers.append(attr)
+
+    for producer in producers:
+        try:
+            value = producer() if callable(producer) else producer
+        except Exception:
+            continue
+
+        payload = _load_json_mapping(value)
+        if payload is not None:
+            return payload
+
+    parse = getattr(response, "parse", None)
+    if callable(parse):
+        try:
+            parsed = parse()
+        except Exception:
+            parsed = None
+        if parsed is not None:
+            payload = _result_to_obj(parsed)
+            if isinstance(payload, dict):
+                return payload
+
+    payload = _result_to_obj(response)
+    if isinstance(payload, dict):
+        return payload
+
+    raise RuntimeError("Unable to parse JSON payload from raw transcription response")
+
+
 def _is_diarize_model(model: str) -> bool:
     return "diarize" in (model or "").lower()
 
@@ -149,6 +233,20 @@ def _get_audio_duration_sec(audio_path: Path) -> float:
         return float(len(audio)) / 1000.0
     except Exception:
         return 0.0
+
+
+def preflight_transcription_environment() -> None:
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        raise SystemExit("Please set OPENAI_API_KEY in your environment")
+
+    missing_tools = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    if missing_tools:
+        missing = ", ".join(missing_tools)
+        raise SystemExit(
+            f"Missing required audio tool(s): {missing}. "
+            "Install ffmpeg so both ffmpeg and ffprobe are available on your PATH."
+        )
 
 
 def _can_use_full_file(audio_path: Path, *, model: str) -> bool:
@@ -195,8 +293,14 @@ def _transcribe_with_retries(
                 kwargs["extra_body"] = extra_body
 
             if response_format == "diarized_json":
-                response = client.audio.transcriptions.with_raw_response.create(**kwargs)
-                return response.json()
+                logger = logging.getLogger("openai.resources.audio.transcriptions")
+                prior_level = logger.level
+                try:
+                    logger.setLevel(max(logging.ERROR, prior_level))
+                    response = client.audio.transcriptions.with_raw_response.create(**kwargs)
+                finally:
+                    logger.setLevel(prior_level)
+                return _extract_raw_json_payload(response)
 
             return client.audio.transcriptions.create(**kwargs)
         except Exception as exc:
@@ -863,20 +967,18 @@ def run_transcribe(
     include_exts: Sequence[str],
     force: bool,
 ) -> None:
-    output_dir = output_dir or (input_dir / "transcripts")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    failures: list[tuple[Path, Exception]] = []
-
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        raise SystemExit("Please set OPENAI_API_KEY in your environment")
+    preflight_transcription_environment()
 
     try:
         from openai import OpenAI
     except Exception as exc:
         raise SystemExit("Missing dependency: install with 'pip install openai'") from exc
 
-    client = OpenAI(api_key=api_key)
+    output_dir = output_dir or (input_dir / "transcripts")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    failures: list[tuple[Path, Exception]] = []
+
+    client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
     audio_files = find_audio_files(input_dir, include_exts)
     if not audio_files:
         print(f"No audio files with extensions {list(include_exts)} under {input_dir}")
